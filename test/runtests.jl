@@ -6,7 +6,7 @@ using DelaunayTriangulation
 const DT = DelaunayTriangulation
 
 using RootsAndPoles
-const RP = RootsAndPoles
+import RootsAndPoles as RP
 
 const RNG = StableRNG(123)
 
