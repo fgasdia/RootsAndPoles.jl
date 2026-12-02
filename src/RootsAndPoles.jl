@@ -261,6 +261,7 @@ is greater than `skinnyratio`, typically 3
 """
 function findskinnyedges!(edgestosplit::Dict, triangles, mesh, skinny_mode::SkinnyMode)
     for T in triangles
+        any(DT.is_ghost_vertex, T) && continue
         e = _skinnyedge(T, mesh, skinny_mode)
         isnothing(e) || get!(edgestosplit, minmax(e...), SpecialEdge.Skinny)
     end
@@ -455,6 +456,17 @@ function midpointcoords!(splitedges, mesh, edgestosplit)
     end
 end
 
+function zonetriangles!(triangles, verts, mesh, candidateedges)
+    empty!(verts)
+    empty!(triangles)
+
+    foreach(e -> push!(verts, e...), candidateedges)
+    for T in each_solid_triangle(mesh)
+        !isdisjoint(T, verts) && push!(triangles, DT.sort_triangle(T))
+    end
+    return nothing
+end
+
 """
     adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck, tol,
         skinny_mode::SkinnyMode=BaseHeightRatio())
@@ -550,6 +562,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     edgestosplit = Dict{EDGETYPE, SpecialEdge.T}()
     edgestocheck = Vector{EDGETYPE}()  # ordered Vector needed
     candidatetriangles = Set{TRIANGLETYPE}()
+    candidateverts = Set{Int}()
 
     iter = 0
     startind = 1
@@ -564,6 +577,9 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         evalfcn!(f, mesh, startind; numtasks)
         empty!(edgestosplit)
         findcandidateedges!(edgestosplit, mesh)
+        ncandidates = length(edgestosplit)
+        maxcandidatelen =
+            ncandidates == 0 ? 0.0 : maximum(e -> edge_length(mesh, e), keys(edgestosplit))
 
         if refinement_mode == :adaptive
             empty!(ga)
@@ -575,19 +591,15 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         end
 
         if refinement_mode == :regular
-            empty!(candidatetriangles)
             candidateedges = getcandidateedges(edgestosplit)
-            union!(candidatetriangles, Iterators.flatten(candidatetriangle(mesh, e) for e in candidateedges))
+            zonetriangles!(candidatetriangles, candidateverts, mesh, candidateedges)
             findskinnyedges!(edgestosplit, candidatetriangles, mesh, skinny_mode)
             filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
         end
 
-        candidateedges = getcandidateedges(edgestosplit)
-        if !isempty(candidateedges) && all(e -> edge_length(mesh, e) < tol, candidateedges)
+        if refinement_mode == :regular && ncandidates > 0 && maxcandidatelen <= tol
             refinement_mode = :accuracy_achieved
-        end
-
-        if isempty(edgestosplit)
+        elseif isempty(edgestosplit)
             refinement_mode = :aborted_empty_edgestosplit
         else
             midpointcoords!(previter.splitedges, mesh, edgestosplit)

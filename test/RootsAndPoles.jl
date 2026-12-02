@@ -158,3 +158,79 @@ end
     @test v == [1.332, 1.395, 1.320, 1.301]
     @test v == v2
 end
+
+function test_accuracy_achieved()
+    f(z) = (z - (0.2 + 0.3im)) / (z - (-0.5 - 0.5im))
+    mesh = ComplexMesh(RP.rectangulardomain(-1-1im, 1+1im, 0.5); rng=RNG)
+    it = MeshIterations(mesh)
+    tol = 1e-9
+    roots, poles = rootsandpoles(f, mesh, FinderParams(tol=tol); refinement_mode=:regular, iterations=it)
+    @test it.refinement_mode[end] == :accuracy_achieved
+    @test roots ≈ [0.2 + 0.3im] atol = tol
+    @test maximum(RP.edge_length(mesh, e) for e in RP.findcandidateedges(mesh)) <= tol
+end
+
+function test_aborted_empty_edgestosplit()
+    f(z) = (z - (0.2 + 0.3im)) / (z - (-0.5 - 0.5im))
+    mesh = ComplexMesh([-1-1im, 1-1im, -1+1im, 1+1im]; rng=RNG)
+    it = MeshIterations(mesh)
+    tol = 1e-9
+    roots, poles = rootsandpoles(f, mesh, FinderParams(tol=tol); refinement_mode=:regular, iterations=it)
+    @test it.refinement_mode[end] == :aborted_empty_edgestosplit
+    @test isempty(roots)
+end
+
+@testset "refinement_mode" begin
+    test_accuracy_achieved()
+    test_aborted_empty_edgestosplit()
+end
+
+@testset "#37: ghost triangles" begin
+    # Reproduction from issue #37. Ghost triangles should not be split.
+    f(z) = (z - (0.2 - 0.9995im))*(z - (-0.4 + 0.3im))/(z - (0.5 + 0.5im))
+    mesh = ComplexMesh([-1-1im, 1-1im, -1+1im, 1+1im]; rng=RNG)
+    it = MeshIterations(mesh)
+    roots, poles = rootsandpoles(f, mesh,
+        FinderParams(tol=1e-9, maxadaptivenodes=100); iterations=it)
+
+    for d in it.splitedges, (e, _) in d
+        @test !any(DT.is_ghost_vertex, e)
+    end
+
+    # The near-boundary root (Im z = -0.9995) is found accurately, with no
+    # spurious root on the domain edge (the failure mode reported in #36).
+    @test length(roots) == 2
+    sort!(roots, by=z -> (real(z), imag(z)))
+    @test roots[1] ≈ -0.4 + 0.3im atol = 1e-6
+    @test roots[2] ≈ 0.2 - 0.9995im atol = 1e-6
+    @test length(poles) == 1
+    @test poles[1] ≈ 0.5 + 0.5im atol = 1e-6
+
+    @test it.refinement_mode[end] == :accuracy_achieved
+    @test length(it.mesh) < 100   # loose bound to guard against regressions
+end
+
+@testset "#37: findskinnyedges!" begin
+    # Ghost triangles should be filtered
+    f(z) = (z - (0.2 - 0.9995im))/(z - (0.5 + 0.5im))
+    mesh = ComplexMesh([-1-1im, 1-1im, -1+1im, 1+1im]; rng=RNG)
+   
+    # A hull edge has a ghost triangle on its outside via candidatetriangle.
+    huledge = first(e for e in each_solid_edge(mesh.tri) if DT.is_boundary_edge(mesh.tri, e))
+    tris = RP.candidatetriangle(mesh, huledge)
+    @test count(T -> any(DT.is_ghost_vertex, T), tris) == 1
+
+    gt = only(T for T in tris if any(DT.is_ghost_vertex, T))
+
+    # Pre-fix behavior: the ghost triangle queues a split of its ghost edge.
+    # Post-fix: nothing.
+    d = Dict{RP.EDGETYPE,RP.SpecialEdge.T}()
+    RP.findskinnyedges!(d, (gt,), mesh, BaseHeightRatio())
+    @test isempty(d)
+
+    # Solid triangle is scanned normally
+    st = only(T for T in tris if !any(DT.is_ghost_vertex, T))
+    d2 = Dict{RP.EDGETYPE,RP.SpecialEdge.T}()
+    RP.findskinnyedges!(d2, (st,), mesh, BaseHeightRatio())
+    @test isempty(d2)
+end
