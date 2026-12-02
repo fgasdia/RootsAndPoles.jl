@@ -501,20 +501,12 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     return nothing
 end
 
-"Return `e` if `e` is in `k` or return `reverse(e)` if `reverse(e)` is in `k`. Otherwise, return `nothing`."
-function edgekey(k, e)
-    re = DT.reverse_edge(e)
-    for v in k
-        v == e && return e
-        v == re && return re
-    end
-    return nothing
-end
-
-function increment_solid!(d, e, k)
+function increment_solid!(d, e)
     DT.is_ghost_edge(e) && return nothing
-    ee = edgekey(k, e)  # existing edge
-    isnothing(ee) ? d[e] = 1 : d[ee] += 1
+
+    re = DT.reverse_edge(e)
+    haskey(d, e) ? (d[e] += 1) : haskey(d, re) ? (d[re] += 1) : (d[e] = 1)
+
     return nothing
 end
 
@@ -534,9 +526,8 @@ end
 function contouredges(triangles)
     edgecount = Dict{EDGETYPE,Int8}()
     for T in triangles
-        k = keys(edgecount)
         A, B, C = DT.triangle_edges(T)
-        foreach(ee -> increment_solid!(edgecount, ee, k), (A, B, C))
+        foreach(ee -> increment_solid!(edgecount, ee), (A, B, C))
     end
     return edgecount
 end
