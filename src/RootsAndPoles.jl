@@ -95,7 +95,6 @@ end
 struct PreviousIteration
     gradients::Dict{TRIANGLETYPE,SVector{2,Float64}}
     splitedges::Set{TRIANGLETYPE}  # includes added midpoints
-    triangles::Set{TRIANGLETYPE}
 end
 
 struct GradientAnalysis
@@ -469,10 +468,12 @@ end
 
 """
     adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck, tol,
-        skinny_mode::SkinnyMode=BaseHeightRatio())
+        nold, skinny_mode::SkinnyMode=BaseHeightRatio())
+
+`nold` is the highest index vertex of the previous iteration. It is startind - 1.
 """
 function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
-    tol, skinny_mode::SkinnyMode=BaseHeightRatio())
+    tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
 
     # Set edge length tolerance for adaptive refinement
     minlength = minimum(e->edge_length(mesh, e), each_solid_edge(mesh))
@@ -487,7 +488,8 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     numtosplit = max(1, length(edgestosplit))
 
     # Longest edge of "skinny" triangles
-    triangles = (T for T in each_solid_triangle(mesh) if !in(T, previter.triangles))
+    # Only need to look at newest triangles (with a vertex added since the last iteration)
+    triangles = (T for T in each_solid_triangle(mesh) if maximum(T) > nold)
     findskinnyedges!(edgestosplit, triangles, mesh, skinny_mode)
 
     remainingedges!(edgestocheck, mesh, edgestosplit, atol)
@@ -495,8 +497,6 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
 
     copy!(previter.gradients, ga.gradients)
-    empty!(previter.triangles)  # avoids allocating a Set of each_solid_triangle in copy!
-    union!(previter.triangles, each_solid_triangle(mesh))
 
     return nothing
 end
@@ -549,8 +549,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
     previter = PreviousIteration(
         Dict{TRIANGLETYPE,SVector{2,Float64}}(),  # gradients
-        Set{TRIANGLETYPE}(),  # prev_splitedges
-        Set{TRIANGLETYPE}(),  # prev_triangles
+        Set{TRIANGLETYPE}()  # prev_splitedges
     )
 
     ga = GradientAnalysis(
@@ -583,7 +582,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
         if refinement_mode == :adaptive
             empty!(ga)
-            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, tol, skinny_mode)
+            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, tol, startind-1, skinny_mode)
 
             if num_solid_vertices(mesh) >= maxadaptivenodes
                 refinement_mode = :regular
