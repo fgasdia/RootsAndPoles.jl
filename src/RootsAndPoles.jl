@@ -267,14 +267,21 @@ function findskinnyedges!(edgestosplit::Dict, triangles, mesh, skinny_mode::Skin
 end
 
 function _skinnyedge(T, mesh, skinny_mode::SkinnyMode)
+    i, j, k = DT.triangle_vertices(T)
     A, B, C = DT.triangle_edges(T)
+    @assert (A, B, C) == ((i, j), (j, k), (k, i)) LazyString("triangle edges do not match triangle vertices")
 
     lA = edge_length(mesh, A)
     lB = edge_length(mesh, B)
     lC = edge_length(mesh, C)
 
     maxlength, imax = findmax((lA, lB, lC))
-    if isskinny(lA, lB, lC, maxlength, skinny_mode)
+
+    # Area via cross product of edge vectors at vertex i
+    ci, cj, ck = coord(mesh, i, j, k)
+    area = abs((cj[1]-ci[1])*(ck[2]-ci[2]) - (cj[2]-ci[2])*(ck[1]-ci[1])) / 2
+
+    if isskinny(lA, lB, lC, maxlength, area, skinny_mode)
         # return the longest edge
         imax == 1 && return A
         imax == 2 && return B
@@ -284,16 +291,14 @@ function _skinnyedge(T, mesh, skinny_mode::SkinnyMode)
     end
 end
 
-function isskinny(lA, lB, lC, maxlength, m::MaxMinRatio)
+function isskinny(lA, lB, lC, maxlength, area, m::MaxMinRatio)
     minlength = minimum((lA, lB, lC))
     return maxlength/minlength > m.threshold
 end
 
-function isskinny(lA, lB, lC, maxlength, m::BaseHeightRatio)
-    s = (lA + lB + lC)/2
-    area = sqrt(abs(s*(s - lA)*(s - lB)*(s - lC)))  # abs in case s ≈ lA, lB, or lC and term is negative
-    h = 2*area/maxlength  # area = 1/2 × b × h
-    return maxlength/h > m.threshold
+function isskinny(lA, lB, lC, maxlength, area, m::BaseHeightRatio)
+    # h = 2*area/maxlength ⇒ maxlength/h = maxlength² / (2*area)
+    return maxlength^2/(2*area) > m.threshold
 end
 
 "Return all edges of `mesh` not in `edgestosplit` with a length of at least `atol`."
