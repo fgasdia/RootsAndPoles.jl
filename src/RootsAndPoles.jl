@@ -24,8 +24,9 @@ using EnumX
 using DelaunayTriangulation
 import DelaunayTriangulation as DT
 
-const TRIANGLETYPE = NTuple{3,Int}
-const EDGETYPE = NTuple{2,Int}
+const VERTEXTYPE = Int
+const TRIANGLETYPE = NTuple{3,VERTEXTYPE}
+const EDGETYPE = NTuple{2,VERTEXTYPE}
 
 """
     FinderParams
@@ -583,7 +584,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
     previter = PreviousIteration(
         Dict{TRIANGLETYPE,SVector{2,Float64}}(),  # gradients
-        Set{TRIANGLETYPE}()  # prev_splitedges
+        Set{TRIANGLETYPE}()
     )
 
     ga = GradientAnalysis(
@@ -596,7 +597,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     edgestocheck = Vector{EDGETYPE}()  # ordered Vector needed
     candidatetriangles = Set{TRIANGLETYPE}()
     candidateedges = Set{EDGETYPE}()
-    candidateverts = Set{Int}()
+    candidateverts = Set{VERTEXTYPE}()
     coordset = Set(mesh.coords)
 
     iter = 0
@@ -826,7 +827,7 @@ ispole(q) = q < 0
 """
     rootsandpoles(f, mesh::ComplexMesh, params=FinderParams();
         refinement_mode=:adaptive,
-        dedupe=true,
+        dedupe::Bool=true,
         skinny_mode::SkinnyMode=BaseHeightRatio(),
         iterations::Union{Nothing,MeshIterations}=nothing)
 
@@ -842,7 +843,7 @@ which to search.
 """
 function rootsandpoles(f, mesh::ComplexMesh, params=FinderParams();
     refinement_mode=:adaptive,
-    dedupe=true,
+    dedupe::Bool=true,
     skinny_mode::SkinnyMode=BaseHeightRatio(),
     iterations::Union{Nothing,MeshIterations}=nothing)
 
@@ -851,9 +852,7 @@ function rootsandpoles(f, mesh::ComplexMesh, params=FinderParams();
     contours = buildregions(mesh, candidateedges)
     roots, poles = evaluateregions(mesh, contours)
 
-    if dedupe
-        dedupe!(roots, poles; tol=params.tol)
-    end
+    dedupe && dedupe!(roots, poles; tol=params.tol)
 
     return roots, poles
 end
@@ -861,7 +860,7 @@ end
 """
     rootsandpoles(f, mesh::ComplexMesh, ::ReturnMultiplicity, params=FinderParams();
         refinement_mode=:adaptive,
-        dedupe=true,
+        dedupe::Bool=true,
         skinny_mode::SkinnyMode=BaseHeightRatio(),
         iterations::Union{Nothing,MeshIterations}=nothing)
 
@@ -870,7 +869,7 @@ is also provided to the `rootsandpoles` function.
 """
 function rootsandpoles(f, mesh::ComplexMesh, ::ReturnMultiplicity, params=FinderParams();
     refinement_mode=:adaptive,
-    dedupe=true,
+    dedupe::Bool=true,
     skinny_mode::SkinnyMode=BaseHeightRatio(),
     iterations::Union{Nothing,MeshIterations}=nothing)
 
