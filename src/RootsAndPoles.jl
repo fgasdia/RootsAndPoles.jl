@@ -301,17 +301,26 @@ function isskinny(lA, lB, lC, maxlength, area, m::BaseHeightRatio)
     return maxlength^2/(2*area) > m.threshold
 end
 
-"Return all edges of `mesh` not in `edgestosplit` with a length of at least `atol`."
-function remainingedges!(edgestocheck, mesh, edgestosplit, atol)
+"""
+    remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+
+Select edges of `mesh` not in `edgestosplit` with length > `tol`, also returning the
+minimum edge length."
+"""
+function remainingedges!(edgestocheck, mesh, edgestosplit, tol)
     K = keys(edgestosplit)
     @assert all(issorted, K) LazyString("each edge of `edgestosplit` must be sorted with `minmax`")
     empty!(edgestocheck)
+    minlength = Inf
     for e in each_solid_edge(mesh)
+        len = edge_length(mesh, e)
+        minlength = min(minlength, len)
         se = minmax(e...)
-        if !in(se, K) && (edge_length(mesh, e) > atol)
+        if !in(se, K) && (len > tol)
             push!(edgestocheck, se)
         end
     end
+    return minlength
 end
 
 """
@@ -480,10 +489,6 @@ end
 function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
     tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
 
-    # Set edge length tolerance for adaptive refinement
-    minlength = minimum(e->edge_length(mesh, e), each_solid_edge(mesh))
-    atol = max(minlength, tol)
-
     # Check condition (5) of SAGRPF for new node zM added to the center of zA and zB:
     # min{ϕA, ϕB} ≤ ϕM ≤ max{ϕA, ϕB}
     # If condition is not met, split all edges attached to node zM
@@ -497,7 +502,11 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     triangles = (T for T in each_solid_triangle(mesh) if maximum(T) > nold)
     findskinnyedges!(edgestosplit, triangles, mesh, skinny_mode)
 
-    remainingedges!(edgestocheck, mesh, edgestosplit, atol)
+    # Deviation from reference implementation:
+    # remainingedges! would use atol, where atol = max(minlength, tol)
+    # minlength is the global shortest length, so no edge is in the interval (tol, minlength) 
+    # therefore, there is no significant difference between atol and tol
+    minlength = remainingedges!(edgestocheck, mesh, edgestosplit, tol)
     filter!(e->edge_length(mesh, e.first) > tol, edgestosplit)
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
 
