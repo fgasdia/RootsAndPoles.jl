@@ -647,6 +647,9 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         @info "Refinement aborted. `maxnodes` reached."
     end
 
+    # Handle case of loop never executing
+    iter == 0 && updatecandidateedges!(candidateedges, mesh, 1)
+
     return candidateedges
 end
 
