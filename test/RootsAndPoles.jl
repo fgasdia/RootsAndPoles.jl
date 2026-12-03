@@ -37,6 +37,13 @@ end
     push!(c.coords, (0.0, 0.0))
     @test c.coords == scoords  # modifies scoords in-place
 
+    # `copy` must not alias triangulation internals
+    @test d.tri !== a.tri  # distinct objects, not just equal
+
+    neighbors_before = collect(DT.get_neighbours(a.tri, 1))
+    DT.add_point!(d.tri, (99.0, 99.0))          # mutate ONLY the copy
+    @test collect(DT.get_neighbours(a.tri, 1)) == neighbors_before
+
     # types
     @test DT.triangle_type(a.tri) == RP.TRIANGLETYPE
     @test DT.edge_type(a.tri) == RP.EDGETYPE
@@ -233,4 +240,60 @@ end
     d2 = Dict{RP.EDGETYPE,RP.SpecialEdge.T}()
     RP.findskinnyedges!(d2, (st,), mesh, BaseHeightRatio())
     @test isempty(d2)
+end
+
+function zone_oracle(mesh, candidateedges)
+    verts = Set{Int}()
+    foreach(e -> push!(verts, e...), candidateedges)
+    return Set(DT.sort_triangle(T) for T in RP.each_solid_triangle(mesh)
+               if !isdisjoint(T, verts))
+    
+    return nothing
+end
+
+star_oracle(mesh, u) = Set(DT.sort_triangle(T) for T in RP.each_solid_triangle(mesh) if u in T)
+
+@testset "zonetriangles! with fantriangles!" begin
+    f(z) = (z - (0.2 - 0.9995im))*(z - (-0.4 + 0.3im))/(z - (0.5 + 0.5im))
+    @testset "Consistency with oracle" begin
+        for seed in (1, 2, 3)
+            mesh = ComplexMesh([-1-1im, 1-1im, -1+1im, 1+1im]; rng=StableRNG(seed))
+            it = MeshIterations(mesh)
+            rootsandpoles(f, mesh, FinderParams(tol=1e-6, maxadaptivenodes=40); iterations=it)
+
+            triangles = Set{RP.TRIANGLETYPE}()
+            verts = Set{RP.VERTEXTYPE}()
+            sawhullcandidate = false
+            for m in it.mesh[2:end]
+                ce = RP.findcandidateedges(m)
+                sawhullcandidate |= any(e -> DT.is_boundary_edge(m.tri, e...), ce)
+
+                RP.zonetriangles!(triangles, verts, m, ce)
+                expected = zone_oracle(m, ce)
+
+                missingtris = setdiff(expected, triangles)
+                extratris = setdiff(triangles, expected)
+                @test isempty(missingtris) || missingtris == []
+                @test isempty(extratris)
+            end
+            @test sawhullcandidate
+        end
+    end
+
+    @testset "fan covers every star from every seed vertex" begin
+        mesh = ComplexMesh([-1-1im, 1-1im, -1+1im, 1+1im]; rng=StableRNG(1))
+        it = MeshIterations(mesh)
+        rootsandpoles(f, mesh, FinderParams(tol=1e-6, maxadaptivenodes=40); iterations=it)
+
+        for m in it.mesh, u in 1:RP.num_solid_vertices(m)
+            expected = star_oracle(m, u)
+            @test !isempty(expected)
+            for v0 in RP.get_neighbours(m, u) # every solid neighbor as seed
+                v0 <= 0 && continue
+                got = Set{RP.TRIANGLETYPE}()
+                RP.fantriangles!(got, m, u, v0)
+                @test got == expected
+            end
+        end
+    end
 end

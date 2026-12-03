@@ -54,7 +54,7 @@ end
 DT.num_solid_vertices(m::ComplexMesh) = DT.num_solid_vertices(m.tri)
 Base.lastindex(m::ComplexMesh) = lastindex(m.coords)
 Base.copy(m::ComplexMesh{T,R}) where {T,R} = ComplexMesh{T,R}(
-    copy(m.coords), copy(m.tri), copy(m.fvals), deepcopy(m.rng)
+    copy(m.coords), deepcopy(m.tri), copy(m.fvals), deepcopy(m.rng)
 )
 
 coord(m::ComplexMesh, i::Int) = m.coords[i]

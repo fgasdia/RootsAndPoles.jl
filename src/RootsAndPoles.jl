@@ -499,13 +499,44 @@ function midpointcoords!(splitedges, mesh, edgestosplit, coordset)
     return splitedges
 end
 
-function zonetriangles!(triangles, verts, mesh, candidateedges)
-    empty!(verts)
-    empty!(triangles)
+"""
+    fantriangles!(triangles, mesh, u, v0)
 
+Push every solid triangle incident to vertex `u` into `triangles`, walking the fan
+around `u` in both rotational directions from neighbor `v0`.
+
+Each walk terminates when the adjacency crosses the hull (ghost/default vertex)
+or when it returns to the seed (interior vertex). The CCW step is
+`get_adjacent(mesh, u, v)`; the CW step is `get_adjacent(mesh, v, u)`.
+"""
+function fantriangles!(triangles, mesh, u, v0)
+    for rotate in (false, true)
+        v = v0
+        while true
+            w = rotate ? get_adjacent(mesh, v, u) : get_adjacent(mesh, u, v)
+            w <= 0 && break
+            # Adjacent guarantees (u,v,w) resp. (v,u,w) is positively oriented;
+            # sort_triangle preserves orientation, so both walks push the SAME
+            # canonical tuple for a shared triangle into the Set.
+            push!(triangles, rotate ? DT.sort_triangle(v, u, w) : DT.sort_triangle(u, v, w))
+            w == v0 && break
+            v = w
+        end
+    end
+    return nothing
+end
+
+function zonetriangles!(triangles, verts, mesh, candidateedges)
+    empty!(triangles)
+    empty!(verts)
+
+    # Unique candidate endpoints; rings of candidate edges around a root share
+    # many vertices, so walk each endpoint once, not once per edge.
     foreach(e -> push!(verts, e...), candidateedges)
-    for T in each_solid_triangle(mesh)
-        !isdisjoint(T, verts) && push!(triangles, DT.sort_triangle(T))
+
+    for u in verts
+        v0 = first(V for V in get_neighbours(mesh, u) if V > 0)
+        fantriangles!(triangles, mesh, u, v0)
     end
     return nothing
 end
