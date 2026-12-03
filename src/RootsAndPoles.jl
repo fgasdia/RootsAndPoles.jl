@@ -462,26 +462,32 @@ function phasediff(pA, pB)
 end
 
 """
-    midpointcoords!(splitedges, mesh, edgestosplit)
+    midpointcoords!(splitedges, mesh, edgestosplit, coordset)
 
 Update `mesh` in place with coordinates at the midpoint of each edge in `edgestosplit`.
 Also updates `splitedges` in place with tuples of `(u, v, i)` for vertices `u, v` of each
 edge and what will be the index of the new vertex in the mesh, `i`.
+`coordset` is a `Set` of coordinates already in the mesh, used to avoid adding duplicate
+coordinates.
 """
-function midpointcoords!(splitedges, mesh, edgestosplit)
+function midpointcoords!(splitedges, mesh, edgestosplit, coordset)
     empty!(splitedges)
     offset = num_solid_vertices(mesh)
-    for (i, e) in enumerate(keys(edgestosplit))
+    nnew = 0
+    for e in keys(edgestosplit)
         u, v = edge_vertices(e)
         mpt = midpoint(mesh, u, v)
 
-        # Must check if mpt is already in mesh.coords, otherwise a degenerate triangle may
-        # cause DelaunayTriangulation to hang
-        if !(mpt in mesh.coords)
-            push!(mesh.coords, midpoint(mesh, u, v))
-            push!(splitedges, (u, v, offset+i))
-        end
+        # Must check if mpt is already in mesh.coords, otherwise a degenerate
+        # triangle may cause DelaunayTriangulation to hang
+        mpt in coordset && continue
+
+        push!(coordset, mpt)
+        push!(mesh.coords, mpt)
+        nnew += 1
+        push!(splitedges, (u, v, offset + nnew))
     end
+    return splitedges
 end
 
 function zonetriangles!(triangles, verts, mesh, candidateedges)
@@ -583,6 +589,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     candidatetriangles = Set{TRIANGLETYPE}()
     candidateedges = Set{EDGETYPE}()
     candidateverts = Set{Int}()
+    coordset = Set(mesh.coords)
 
     iter = 0
     startind = 1
@@ -624,7 +631,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         elseif isempty(edgestosplit)
             refinement_mode = :aborted_empty_edgestosplit
         else
-            midpointcoords!(previter.splitedges, mesh, edgestosplit)
+            midpointcoords!(previter.splitedges, mesh, edgestosplit, coordset)
         end
 
         if !isnothing(iterations)
