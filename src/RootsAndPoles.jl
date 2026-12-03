@@ -147,12 +147,20 @@ Function evaluation is multithreaded into `numtasks` number of tasks.
 """
 function evalfcn!(f, mesh, startindex; numtasks=Threads.nthreads())
     indices = startindex:lastindex(mesh)
-    @sync for inds in chunks(indices; n=numtasks, split=RoundRobin())
-        @spawn for i in inds
+    if numtasks == 1
+        for i in indices
             z = complex(coord(mesh, i)...)
             mesh.fvals[i] = f(z)
         end
+    else
+        @sync for inds in chunks(indices; n=numtasks, split=RoundRobin())
+            @spawn for i in inds
+                z = complex(coord(mesh, i)...)
+                mesh.fvals[i] = f(z)
+            end
+        end
     end
+    return nothing
 end
 
 """
@@ -607,7 +615,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         empty!(edgestosplit)
         foreach(e -> edgestosplit[e] = SpecialEdge.Candidate, candidateedges)
 
-        ncandidates = length(edgestosplit)
+        ncandidates = length(candidateedges)
         maxcandidatelen =
             ncandidates == 0 ? 0.0 : maximum(e -> edge_length(mesh, e), keys(edgestosplit))
 
