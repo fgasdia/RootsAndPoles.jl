@@ -22,10 +22,11 @@ using LinearAlgebra, Random
 using StaticArrays, ChunkSplitters
 using EnumX
 using DelaunayTriangulation
-const DT = DelaunayTriangulation
+import DelaunayTriangulation as DT
 
-const TRIANGLETYPE = NTuple{3,Int}
-const EDGETYPE = NTuple{2,Int}
+const VERTEXTYPE = Int
+const TRIANGLETYPE = NTuple{3,VERTEXTYPE}
+const EDGETYPE = NTuple{2,VERTEXTYPE}
 
 """
     FinderParams
@@ -95,7 +96,6 @@ end
 struct PreviousIteration
     gradients::Dict{TRIANGLETYPE,SVector{2,Float64}}
     splitedges::Set{TRIANGLETYPE}  # includes added midpoints
-    triangles::Set{TRIANGLETYPE}
 end
 
 struct GradientAnalysis
@@ -148,40 +148,63 @@ Function evaluation is multithreaded into `numtasks` number of tasks.
 """
 function evalfcn!(f, mesh, startindex; numtasks=Threads.nthreads())
     indices = startindex:lastindex(mesh)
-    @sync for inds in chunks(indices; n=numtasks, split=RoundRobin())
-        @spawn for i in inds
+    if numtasks == 1
+        for i in indices
             z = complex(coord(mesh, i)...)
             mesh.fvals[i] = f(z)
         end
+    else
+        @sync for inds in chunks(indices; n=numtasks, split=RoundRobin())
+            @spawn for i in inds
+                z = complex(coord(mesh, i)...)
+                mesh.fvals[i] = f(z)
+            end
+        end
     end
+    return nothing
 end
 
 """
-    findcandidateedges(mesh)
+    iscandidateedge(edge, mesh)
 
-Return a `Set` of edges within `mesh` for which the change in [`quadrant`](@ref) between
-nodes is 2.
+Return `true` if the given edge in `mesh` is a candidate edge, i.e., the change in
+[`quadrant`](@ref) between its nodes is 2.
 
 Roots or poles are located where the regions described by four different quadrants meet.
 Since any triangulation of the four nodes located in the four different quadrants requires
 at least one edge of ``|ΔQ| = 2``, then all such edges are candidates for locating a
 root or pole.
 """
-findcandidateedges(mesh) = Set(minmax(e...) for e in each_solid_edge(mesh) if iscandidateedge(e, mesh))
-
-function findcandidateedges!(edgestosplit::Dict, mesh)
-    for e in each_solid_edge(mesh)
-        if iscandidateedge(e, mesh)
-            edgestosplit[minmax(e...)] = SpecialEdge.Candidate
-        end 
-    end
-end
-
 function iscandidateedge(edge, mesh)
     A, B = edge_vertices(edge)
     qA, qB = quadrant(mesh, A, B)
     ΔQ = abs(qA - qB)
     return ΔQ == 2
+end
+
+# Convenience function for tests
+findcandidateedges(mesh) = Set(minmax(e...) for e in each_solid_edge(mesh) if iscandidateedge(e, mesh))
+
+"""
+    updatecandidateedges!(candidateedges, mesh, startind)
+
+Bring the persistent candidate-edge set `candidateedges` up to date with `mesh`, assuming
+`startind` is the first vertex index inserted since `candidateedges` was last updated.
+"""
+function updatecandidateedges!(candidateedges, mesh, startind)
+    # drop edges destroyed since last update (split or flipped)
+    filter!(e -> DT.edge_exists(mesh.tri, e), candidateedges)
+
+    # Add edges created since last update (incident to a vertex with index >= startind)
+    for v in startind:num_solid_vertices(mesh)
+        for W in get_neighbours(mesh, v)
+            DT.is_ghost_vertex(W) && continue
+            e = minmax(v, W)
+            (e in candidateedges || !iscandidateedge(e, mesh)) && continue
+            push!(candidateedges, e)
+        end
+    end
+    return candidateedges
 end
 
 """
@@ -261,20 +284,28 @@ is greater than `skinnyratio`, typically 3
 """
 function findskinnyedges!(edgestosplit::Dict, triangles, mesh, skinny_mode::SkinnyMode)
     for T in triangles
+        any(DT.is_ghost_vertex, T) && continue
         e = _skinnyedge(T, mesh, skinny_mode)
         isnothing(e) || get!(edgestosplit, minmax(e...), SpecialEdge.Skinny)
     end
 end
 
 function _skinnyedge(T, mesh, skinny_mode::SkinnyMode)
+    i, j, k = DT.triangle_vertices(T)
     A, B, C = DT.triangle_edges(T)
+    @assert (A, B, C) == ((i, j), (j, k), (k, i)) LazyString("triangle edges do not match triangle vertices")
 
     lA = edge_length(mesh, A)
     lB = edge_length(mesh, B)
     lC = edge_length(mesh, C)
 
     maxlength, imax = findmax((lA, lB, lC))
-    if isskinny(lA, lB, lC, maxlength, skinny_mode)
+
+    # Area via cross product of edge vectors at vertex i
+    ci, cj, ck = coord(mesh, i, j, k)
+    area = abs((cj[1]-ci[1])*(ck[2]-ci[2]) - (cj[2]-ci[2])*(ck[1]-ci[1])) / 2
+
+    if isskinny(lA, lB, lC, maxlength, area, skinny_mode)
         # return the longest edge
         imax == 1 && return A
         imax == 2 && return B
@@ -284,29 +315,36 @@ function _skinnyedge(T, mesh, skinny_mode::SkinnyMode)
     end
 end
 
-function isskinny(lA, lB, lC, maxlength, m::MaxMinRatio)
+function isskinny(lA, lB, lC, maxlength, area, m::MaxMinRatio)
     minlength = minimum((lA, lB, lC))
     return maxlength/minlength > m.threshold
 end
 
-function isskinny(lA, lB, lC, maxlength, m::BaseHeightRatio)
-    s = (lA + lB + lC)/2
-    area = sqrt(abs(s*(s - lA)*(s - lB)*(s - lC)))  # abs in case s ≈ lA, lB, or lC and term is negative
-    h = 2*area/maxlength  # area = 1/2 × b × h
-    return maxlength/h > m.threshold
+function isskinny(lA, lB, lC, maxlength, area, m::BaseHeightRatio)
+    # h = 2*area/maxlength ⇒ maxlength/h = maxlength² / (2*area)
+    return maxlength^2/(2*area) > m.threshold
 end
 
-"Return all edges of `mesh` not in `edgestosplit` with a length of at least `atol`."
-function remainingedges!(edgestocheck, mesh, edgestosplit, atol)
+"""
+    remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+
+Select edges of `mesh` not in `edgestosplit` with length > `tol`, also returning the
+minimum edge length."
+"""
+function remainingedges!(edgestocheck, mesh, edgestosplit, tol)
     K = keys(edgestosplit)
     @assert all(issorted, K) LazyString("each edge of `edgestosplit` must be sorted with `minmax`")
     empty!(edgestocheck)
+    minlength = Inf
     for e in each_solid_edge(mesh)
+        len = edge_length(mesh, e)
+        minlength = min(minlength, len)
         se = minmax(e...)
-        if !in(se, K) && (edge_length(mesh, e) > atol)
+        if !in(se, K) && (len > tol)
             push!(edgestocheck, se)
         end
     end
+    return minlength
 end
 
 """
@@ -433,38 +471,84 @@ function phasediff(pA, pB)
 end
 
 """
-    midpointcoords!(splitedges, mesh, edgestosplit)
+    midpointcoords!(splitedges, mesh, edgestosplit, coordset)
 
 Update `mesh` in place with coordinates at the midpoint of each edge in `edgestosplit`.
 Also updates `splitedges` in place with tuples of `(u, v, i)` for vertices `u, v` of each
 edge and what will be the index of the new vertex in the mesh, `i`.
+`coordset` is a `Set` of coordinates already in the mesh, used to avoid adding duplicate
+coordinates.
 """
-function midpointcoords!(splitedges, mesh, edgestosplit)
+function midpointcoords!(splitedges, mesh, edgestosplit, coordset)
     empty!(splitedges)
     offset = num_solid_vertices(mesh)
-    for (i, e) in enumerate(keys(edgestosplit))
+    nnew = 0
+    for e in keys(edgestosplit)
         u, v = edge_vertices(e)
         mpt = midpoint(mesh, u, v)
 
-        # Must check if mpt is already in mesh.coords, otherwise a degenerate triangle may
-        # cause DelaunayTriangulation to hang
-        if !(mpt in mesh.coords)
-            push!(mesh.coords, midpoint(mesh, u, v))
-            push!(splitedges, (u, v, offset+i))
+        # Must check if mpt is already in mesh.coords, otherwise a degenerate
+        # triangle may cause DelaunayTriangulation to hang
+        mpt in coordset && continue
+
+        push!(coordset, mpt)
+        push!(mesh.coords, mpt)
+        nnew += 1
+        push!(splitedges, (u, v, offset + nnew))
+    end
+    return splitedges
+end
+
+"""
+    fantriangles!(triangles, mesh, u, v0)
+
+Push every solid triangle incident to vertex `u` into `triangles`, walking the fan
+around `u` in both rotational directions from neighbor `v0`.
+
+Each walk terminates when the adjacency crosses the hull (ghost/default vertex)
+or when it returns to the seed (interior vertex). The CCW step is
+`get_adjacent(mesh, u, v)`; the CW step is `get_adjacent(mesh, v, u)`.
+"""
+function fantriangles!(triangles, mesh, u, v0)
+    for rotate in (false, true)
+        v = v0
+        while true
+            w = rotate ? get_adjacent(mesh, v, u) : get_adjacent(mesh, u, v)
+            w <= 0 && break
+            # Adjacent guarantees (u,v,w) resp. (v,u,w) is positively oriented;
+            # sort_triangle preserves orientation, so both walks push the SAME
+            # canonical tuple for a shared triangle into the Set.
+            push!(triangles, rotate ? DT.sort_triangle(v, u, w) : DT.sort_triangle(u, v, w))
+            w == v0 && break
+            v = w
         end
     end
+    return nothing
+end
+
+function zonetriangles!(triangles, verts, mesh, candidateedges)
+    empty!(triangles)
+    empty!(verts)
+
+    # Unique candidate endpoints; rings of candidate edges around a root share
+    # many vertices, so walk each endpoint once, not once per edge.
+    foreach(e -> push!(verts, e...), candidateedges)
+
+    for u in verts
+        v0 = first(V for V in get_neighbours(mesh, u) if V > 0)
+        fantriangles!(triangles, mesh, u, v0)
+    end
+    return nothing
 end
 
 """
     adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck, tol,
-        skinny_mode::SkinnyMode=BaseHeightRatio())
+        nold, skinny_mode::SkinnyMode=BaseHeightRatio())
+
+`nold` is the highest index vertex of the previous iteration. It is startind - 1.
 """
 function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
-    tol, skinny_mode::SkinnyMode=BaseHeightRatio())
-
-    # Set edge length tolerance for adaptive refinement
-    minlength = minimum(e->edge_length(mesh, e), each_solid_edge(mesh))
-    atol = max(minlength, tol)
+    tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
 
     # Check condition (5) of SAGRPF for new node zM added to the center of zA and zB:
     # min{ϕA, ϕB} ≤ ϕM ≤ max{ϕA, ϕB}
@@ -475,34 +559,29 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     numtosplit = max(1, length(edgestosplit))
 
     # Longest edge of "skinny" triangles
-    triangles = (T for T in each_solid_triangle(mesh) if !in(T, previter.triangles))
+    # Only need to look at newest triangles (with a vertex added since the last iteration)
+    triangles = (T for T in each_solid_triangle(mesh) if maximum(T) > nold)
     findskinnyedges!(edgestosplit, triangles, mesh, skinny_mode)
 
-    remainingedges!(edgestocheck, mesh, edgestosplit, atol)
-    filter!(e->edge_length(mesh, e.first) > tol, edgestosplit)
+    # Deviation from reference implementation:
+    # remainingedges! would use atol, where atol = max(minlength, tol)
+    # minlength is the global shortest length, so no edge is in the interval (tol, minlength) 
+    # therefore, there is no significant difference between atol and tol
+    minlength = remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+    filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
 
     copy!(previter.gradients, ga.gradients)
-    empty!(previter.triangles)  # avoids allocating a Set of each_solid_triangle in copy!
-    union!(previter.triangles, each_solid_triangle(mesh))
 
     return nothing
 end
 
-"Return `e` if `e` is in `k` or return `reverse(e)` if `reverse(e)` is in `k`. Otherwise, return `nothing`."
-function edgekey(k, e)
-    re = DT.reverse_edge(e)
-    for v in k
-        v == e && return e
-        v == re && return re
-    end
-    return nothing
-end
-
-function increment_solid!(d, e, k)
+function increment_solid!(d, e)
     DT.is_ghost_edge(e) && return nothing
-    ee = edgekey(k, e)  # existing edge
-    isnothing(ee) ? d[e] = 1 : d[ee] += 1
+
+    re = DT.reverse_edge(e)
+    haskey(d, e) ? (d[e] += 1) : haskey(d, re) ? (d[re] += 1) : (d[e] = 1)
+
     return nothing
 end
 
@@ -522,9 +601,8 @@ end
 function contouredges(triangles)
     edgecount = Dict{EDGETYPE,Int8}()
     for T in triangles
-        k = keys(edgecount)
         A, B, C = DT.triangle_edges(T)
-        foreach(ee -> increment_solid!(edgecount, ee, k), (A, B, C))
+        foreach(ee -> increment_solid!(edgecount, ee), (A, B, C))
     end
     return edgecount
 end
@@ -537,8 +615,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
     previter = PreviousIteration(
         Dict{TRIANGLETYPE,SVector{2,Float64}}(),  # gradients
-        Set{TRIANGLETYPE}(),  # prev_splitedges
-        Set{TRIANGLETYPE}(),  # prev_triangles
+        Set{TRIANGLETYPE}()
     )
 
     ga = GradientAnalysis(
@@ -550,6 +627,9 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     edgestosplit = Dict{EDGETYPE, SpecialEdge.T}()
     edgestocheck = Vector{EDGETYPE}()  # ordered Vector needed
     candidatetriangles = Set{TRIANGLETYPE}()
+    candidateedges = Set{EDGETYPE}()
+    candidateverts = Set{VERTEXTYPE}()
+    coordset = Set(mesh.coords)
 
     iter = 0
     startind = 1
@@ -562,12 +642,18 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         end
 
         evalfcn!(f, mesh, startind; numtasks)
+
+        updatecandidateedges!(candidateedges, mesh, startind)
         empty!(edgestosplit)
-        findcandidateedges!(edgestosplit, mesh)
+        foreach(e -> edgestosplit[e] = SpecialEdge.Candidate, candidateedges)
+
+        ncandidates = length(candidateedges)
+        maxcandidatelen =
+            ncandidates == 0 ? 0.0 : maximum(e -> edge_length(mesh, e), keys(edgestosplit))
 
         if refinement_mode == :adaptive
             empty!(ga)
-            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, tol, skinny_mode)
+            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, tol, startind-1, skinny_mode)
 
             if num_solid_vertices(mesh) >= maxadaptivenodes
                 refinement_mode = :regular
@@ -575,22 +661,17 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         end
 
         if refinement_mode == :regular
-            empty!(candidatetriangles)
-            candidateedges = getcandidateedges(edgestosplit)
-            union!(candidatetriangles, Iterators.flatten(candidatetriangle(mesh, e) for e in candidateedges))
+            zonetriangles!(candidatetriangles, candidateverts, mesh, candidateedges)
             findskinnyedges!(edgestosplit, candidatetriangles, mesh, skinny_mode)
             filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
         end
 
-        candidateedges = getcandidateedges(edgestosplit)
-        if !isempty(candidateedges) && all(e -> edge_length(mesh, e) < tol, candidateedges)
+        if refinement_mode == :regular && ncandidates > 0 && maxcandidatelen <= tol
             refinement_mode = :accuracy_achieved
-        end
-
-        if isempty(edgestosplit)
+        elseif isempty(edgestosplit)
             refinement_mode = :aborted_empty_edgestosplit
         else
-            midpointcoords!(previter.splitedges, mesh, edgestosplit)
+            midpointcoords!(previter.splitedges, mesh, edgestosplit, coordset)
         end
 
         if !isnothing(iterations)
@@ -603,16 +684,19 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     if iter >= maxiters
         @info "Refinement aborted. `maxiters` reached."
     elseif num_solid_vertices(mesh) >= maxnodes
-        candidateedges = getcandidateedges(edgestosplit)
         @info "Refinement aborted. `maxnodes` reached."
     end
+
+    # Handle case of loop never executing
+    iter == 0 && updatecandidateedges!(candidateedges, mesh, 1)
+
+    return candidateedges
 end
 
-function buildregions(mesh)
-    candidateedges = findcandidateedges(mesh)
+function buildregions(mesh, candidateedges)
     triangles = findcandidatetriangles(mesh, candidateedges)
     edgecount = contouredges(triangles)
-    filter!(p->p.second == 1, edgecount)  # select edges that were part of a single triangle
+    filter!(p -> p.second == 1, edgecount)  # select edges that were part of a single triangle
 
     contours = Vector{Set{EDGETYPE}}()
     contourcount = 1
@@ -774,7 +858,7 @@ ispole(q) = q < 0
 """
     rootsandpoles(f, mesh::ComplexMesh, params=FinderParams();
         refinement_mode=:adaptive,
-        dedupe=true,
+        dedupe::Bool=true,
         skinny_mode::SkinnyMode=BaseHeightRatio(),
         iterations::Union{Nothing,MeshIterations}=nothing)
 
@@ -790,18 +874,16 @@ which to search.
 """
 function rootsandpoles(f, mesh::ComplexMesh, params=FinderParams();
     refinement_mode=:adaptive,
-    dedupe=true,
+    dedupe::Bool=true,
     skinny_mode::SkinnyMode=BaseHeightRatio(),
     iterations::Union{Nothing,MeshIterations}=nothing)
 
-    refinemesh!(f, mesh; params, refinement_mode, skinny_mode, iterations)
+    candidateedges = refinemesh!(f, mesh; params, refinement_mode, skinny_mode, iterations)
 
-    contours = buildregions(mesh)
+    contours = buildregions(mesh, candidateedges)
     roots, poles = evaluateregions(mesh, contours)
 
-    if dedupe
-        dedupe!(roots, poles; tol=params.tol)
-    end
+    dedupe && dedupe!(roots, poles; tol=params.tol)
 
     return roots, poles
 end
@@ -809,7 +891,7 @@ end
 """
     rootsandpoles(f, mesh::ComplexMesh, ::ReturnMultiplicity, params=FinderParams();
         refinement_mode=:adaptive,
-        dedupe=true,
+        dedupe::Bool=true,
         skinny_mode::SkinnyMode=BaseHeightRatio(),
         iterations::Union{Nothing,MeshIterations}=nothing)
 
@@ -818,13 +900,13 @@ is also provided to the `rootsandpoles` function.
 """
 function rootsandpoles(f, mesh::ComplexMesh, ::ReturnMultiplicity, params=FinderParams();
     refinement_mode=:adaptive,
-    dedupe=true,
+    dedupe::Bool=true,
     skinny_mode::SkinnyMode=BaseHeightRatio(),
     iterations::Union{Nothing,MeshIterations}=nothing)
 
-    refinemesh!(f, mesh; params, refinement_mode, skinny_mode, iterations)
+    candidateedges = refinemesh!(f, mesh; params, refinement_mode, skinny_mode, iterations)
 
-    contours = buildregions(mesh)
+    contours = buildregions(mesh, candidateedges)
     roots, poles, rootmult, polemult = evaluateregions(mesh, contours, ReturnMultiplicity())
     
     if dedupe
