@@ -54,7 +54,7 @@ end
 DT.num_solid_vertices(m::ComplexMesh) = DT.num_solid_vertices(m.tri)
 Base.lastindex(m::ComplexMesh) = lastindex(m.coords)
 Base.copy(m::ComplexMesh{T,R}) where {T,R} = ComplexMesh{T,R}(
-    copy(m.coords), copy(m.tri), copy(m.fvals), m.rng
+    copy(m.coords), copy(m.tri), copy(m.fvals), deepcopy(m.rng)
 )
 
 coord(m::ComplexMesh, i::Int) = m.coords[i]
@@ -74,6 +74,16 @@ get_adjacent(m::ComplexMesh, a, b) = DT.get_adjacent(m.tri, a, b)
 get_neighbours(m::ComplexMesh, M) = DT.get_neighbours(m.tri, M)
 midpoint(m::ComplexMesh, u, v) = DT.midpoint(m.tri, u, v)
 
+"""
+    addpoints!(m::ComplexMesh)
+
+Add any new points in `m.coords` to the triangulation `m.tri`.
+This function modifies `m.tri` and `m.fvals` in-place.
+
+!!! note
+
+    Vertex indices are append-only; the incremental refinement paths rely on this.
+"""
 function addpoints!(m::ComplexMesh)
     n = num_solid_vertices(m.tri)
     nnew = length(m.coords)
