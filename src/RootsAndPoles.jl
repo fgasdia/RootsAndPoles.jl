@@ -326,15 +326,18 @@ function isskinny(lA, lB, lC, maxlength, area, m::BaseHeightRatio)
 end
 
 """
-    remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+    remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
 
-Select edges of `mesh` not in `edgestosplit` with length > `tol`, also returning the
-minimum edge length."
+Select edges of `mesh` not in `edgestosplit` with length greater than
+`max(minlength, tol)`, where `minlength` is the minimum length over all solid
+edges, and return `minlength`.
+`edgelengths` is a scratch vector that parallels `edgestocheck` on return.
 """
-function remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+function remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
     K = keys(edgestosplit)
     @assert all(issorted, K) LazyString("each edge of `edgestosplit` must be sorted with `minmax`")
     empty!(edgestocheck)
+    empty!(edgelengths)
     minlength = Inf
     for e in each_solid_edge(mesh)
         len = edge_length(mesh, e)
@@ -342,7 +345,24 @@ function remainingedges!(edgestocheck, mesh, edgestosplit, tol)
         se = minmax(e...)
         if !in(se, K) && (len > tol)
             push!(edgestocheck, se)
+            push!(edgelengths, len)
         end
+    end
+
+    # Entries with len <= atol must be excluded: on lattice meshes many edges tie exactly
+    # at minlength, and admitting them changes gradient-split selection.
+    atol = max(minlength, tol)
+    if atol > tol
+        n = 0
+        for i in eachindex(edgestocheck)
+            if edgelengths[i] > atol
+                n += 1
+                edgestocheck[n] = edgestocheck[i]
+                edgelengths[n] = edgelengths[i]
+            end
+        end
+        resize!(edgestocheck, n)
+        resize!(edgelengths, n)
     end
     return minlength
 end
@@ -548,7 +568,7 @@ end
 `nold` is the highest index vertex of the previous iteration. It is startind - 1.
 """
 function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
-    tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
+    edgelengths, tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
 
     # Check condition (5) of SAGRPF for new node zM added to the center of zA and zB:
     # min{ϕA, ϕB} ≤ ϕM ≤ max{ϕA, ϕB}
@@ -567,7 +587,7 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     # remainingedges! would use atol, where atol = max(minlength, tol)
     # minlength is the global shortest length, so no edge is in the interval (tol, minlength) 
     # therefore, there is no significant difference between atol and tol
-    minlength = remainingedges!(edgestocheck, mesh, edgestosplit, tol)
+    minlength = remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
     filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
 
@@ -626,6 +646,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
     edgestosplit = Dict{EDGETYPE, SpecialEdge.T}()
     edgestocheck = Vector{EDGETYPE}()  # ordered Vector needed
+    edgelengths = Vector{Float64}()  # ordered Vector needed
     candidatetriangles = Set{TRIANGLETYPE}()
     candidateedges = Set{EDGETYPE}()
     candidateverts = Set{VERTEXTYPE}()
@@ -653,7 +674,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
         if refinement_mode == :adaptive
             empty!(ga)
-            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, tol, startind-1, skinny_mode)
+            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, edgelengths, tol, startind-1, skinny_mode)
 
             if num_solid_vertices(mesh) >= maxadaptivenodes
                 refinement_mode = :regular
