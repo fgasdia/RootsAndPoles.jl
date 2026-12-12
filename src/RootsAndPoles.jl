@@ -583,10 +583,6 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edg
     triangles = (T for T in each_solid_triangle(mesh) if maximum(T) > nold)
     findskinnyedges!(edgestosplit, triangles, mesh, skinny_mode)
 
-    # Deviation from reference implementation:
-    # remainingedges! would use atol, where atol = max(minlength, tol)
-    # minlength is the global shortest length, so no edge is in the interval (tol, minlength) 
-    # therefore, there is no significant difference between atol and tol
     minlength = remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
     filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
