@@ -53,9 +53,13 @@ end
 "Return the number of vertices in mesh `m`."
 DT.num_solid_vertices(m::ComplexMesh) = DT.num_solid_vertices(m.tri)
 Base.lastindex(m::ComplexMesh) = lastindex(m.coords)
-Base.copy(m::ComplexMesh{T,R}) where {T,R} = ComplexMesh{T,R}(
-    copy(m.coords), deepcopy(m.tri), copy(m.fvals), deepcopy(m.rng)
-)
+# The triangulation reads its points from the mesh's coordinate vector, and refinement
+# appends to that vector before inserting each new vertex. Copy both together so that the
+# copy keeps one shared vector of its own.
+function Base.copy(m::ComplexMesh{T,R}) where {T,R}
+    coords, tri = deepcopy((m.coords, m.tri))
+    return ComplexMesh{T,R}(coords, tri, copy(m.fvals), deepcopy(m.rng))
+end
 
 coord(m::ComplexMesh, i::Int) = m.coords[i]
 coord(m::ComplexMesh, i::Vararg{Int, N}) where {N} = ntuple(j -> coord(m, i[j]), Val(N))

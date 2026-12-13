@@ -127,6 +127,22 @@ end
     end
 end
 
+@testset "copy can be refined" begin
+    # A copied mesh must refine like the original: its triangulation reads its own coordinates.
+    f(z) = (z - 1)*(z + 1im)/(z - 0.5im)
+    coords = [(x, y) for x in range(-2, 2, length=12) for y in range(-2, 2, length=12)]
+    mesh = ComplexMesh(coords; rng=StableRNG(1))
+    snapshot = copy(mesh)
+    @test snapshot.coords === DT.get_points(snapshot.tri)
+    @test snapshot.coords !== mesh.coords
+    z1, p1 = rootsandpoles(f, mesh)
+    z2, p2 = rootsandpoles(f, snapshot)
+    @test z2 == z1
+    @test p2 == p1
+    @test approxmatch(z1, [1, -1im])
+    @test approxmatch(p1, [0.5im])
+end
+
 @testset "GradientAnalysis" begin
     @test isconcretetype(RP.GradientAnalysis)
 
