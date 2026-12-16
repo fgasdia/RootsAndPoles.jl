@@ -29,18 +29,45 @@ const TRIANGLETYPE = NTuple{3,VERTEXTYPE}
 const EDGETYPE = NTuple{2,VERTEXTYPE}
 
 """
+    AggressivenessParams
+
+Optional adaptive refinement parameters passed via the `aggressiveness`
+field of `FinderParams`. The default (`aggressiveness = nothing`) reproduces
+the reference SA-GRPF/GRPF behavior.
+
+# Fields
+
+- `growth_cap_factor::Float64 = 2.0`: per-iteration edge insertion cap. At most
+    `floor(growth_cap_factor * N)` edges (with `N` the current solid-node count,
+    additionally clamped by `maxnodes - N`) are inserted per iteration; excess
+    entries in `edgestosplit` are trimmed in drop order: extreme, then
+    lowest-rank gradient slots, then skinny, then candidates. Inert on healthy
+    runs where the cap is never hit.
+
+Use of AggressivenessParams is recommended for expensive functions with tightly clustered
+roots/poles. It controls how eagerly the mesh is refined toward the phase gradient
+structure, letting the solver spend more time on difficult regions and less on already
+well-resolved regions.
+"""
+@kwdef struct AggressivenessParams
+    growth_cap_factor::Float64 = 2.0
+end
+
+"""
     FinderParams
 
 # Fields
 
 - `tol::Float64 = 1e-9`: maximum edge length of the triangulation before returning.
 - `maxiters::Int = 1000`: maximum number of refinement iterations before returning.
-- `maxadaptivenodes::Int = 2000`: maximum number of nodes in the triangulation
-    built from the adaptive mesh algorithm of SA-GPRF before switching to regular GRPF
-    refinement.
+- `maxadaptivenodes::Int = 2000`: node budget for the adaptive (SA-GRPF) phase
+    before switching to regular GRPF refinement.
 - `maxnodes::Int = 20000`: maximum number of nodes in the triangulation before returning.
 - `numtasks::Int = 1`: spawn `numtasks` tasks to evaluate the user-provided function
     across the triangulation.
+- `aggressiveness::Union{Nothing,AggressivenessParams} = nothing`: `nothing` gives
+    reference SA-GRPF/GRPF behavior; `AggressivenessParams(...)` opts into the gated
+    refinement mode (see [`AggressivenessParams`](@ref)).
 """
 @kwdef struct FinderParams
     tol::Float64 = 1e-9
@@ -48,6 +75,28 @@ const EDGETYPE = NTuple{2,VERTEXTYPE}
     maxadaptivenodes::Int = 2000
     maxnodes::Int = 20000
     numtasks::Int = 1
+    aggressiveness::Union{Nothing,AggressivenessParams} = nothing
+end
+
+struct GradientAnalysis
+    gradients::Dict{TRIANGLETYPE,SVector{2,Float64}}
+    indicators::Vector{Float64}
+    remainingedgelengths::Vector{Float64}
+    selectedgrad::Vector{EDGETYPE}
+end
+Base.empty!(ga::GradientAnalysis) = foreach(f->empty!(getfield(ga, f)), fieldnames(GradientAnalysis))
+
+"Per-iteration insertion bookkeeping (gated-mode attribution data)."
+struct MeshStats
+    ncand::Int
+    nextreme::Int
+    nskinny::Int
+    ngrad::Int
+    ndrop_ext::Int
+    ndrop_grad::Int
+    ndrop_skinny::Int
+    ndrop_cand::Int
+    cap::Int
 end
 
 struct ReturnMultiplicity end
@@ -75,15 +124,19 @@ include("coordinate_domains.jl")
     Gradient = 4
     Normal = 0
 end
-getcandidateedges(E::Dict) = (e.first for e in E if e.second == SpecialEdge.Candidate)
 
 struct MeshIterations{M<:ComplexMesh}
     mesh::Vector{M}
     splitedges::Vector{Dict{EDGETYPE,SpecialEdge.T}}  # reason for splitting
     refinement_mode::Vector{Symbol}
+    stats::Vector{MeshStats}
 end
 MeshIterations(m::M) where {M} =
-    MeshIterations{M}(Vector{M}(), Vector{Dict{EDGETYPE,SpecialEdge.T}}(), Vector{Symbol}())
+    MeshIterations{M}(Vector{M}(), Vector{Dict{EDGETYPE,SpecialEdge.T}}(),
+                      Vector{Symbol}(), MeshStats[])
+MeshIterations{M}(mesh, edges, modes) where {M} =
+    MeshIterations{M}(mesh, edges, modes, MeshStats[])
+push_stats!(mi::MeshIterations, s) = push!(mi.stats, s)
 push_mesh!(mi::MeshIterations, m) = push!(mi.mesh, m)
 push_edges!(mi::MeshIterations, e) = push!(mi.splitedges, e)
 push_mode!(mi::MeshIterations, m) = push!(mi.refinement_mode, m)
@@ -98,15 +151,8 @@ struct PreviousIteration
     splitedges::Set{TRIANGLETYPE}  # includes added midpoints
 end
 
-struct GradientAnalysis
-    gradients::Dict{TRIANGLETYPE,SVector{2,Float64}}
-    indicators::Vector{Float64}
-    remainingedgelengths::Vector{Float64}
-end
-Base.empty!(ga::GradientAnalysis) = foreach(f->empty!(getfield(ga, f)), fieldnames(GradientAnalysis))
-
 export FinderParams, MaxMinRatio, BaseHeightRatio
-export ComplexMesh, MeshIterations, ReturnMultiplicity, SpecialEdge
+export ComplexMesh, MeshIterations, ReturnMultiplicity, SpecialEdge, AggressivenessParams
 export rootsandpoles
 
 
@@ -208,29 +254,28 @@ function updatecandidateedges!(candidateedges, mesh, startind)
 end
 
 """
-    findextremeedges!(edgestosplit::Dict, splitedges, mesh)
+    findextremeedges!(edgestosplit, splitedges, mesh)
 
-Return edges for further refinement if the phase of nodes added in the last iteration is
-is outside the range of the phases of the original edge nodes.
-
-For node ``m`` added between nodes ``a`` and ``b``, if ``min{ϕₐ,ϕᵦ} ≤ ϕₘ ≤ min{ϕₐ,ϕᵦ}`` is
-not true, then every edge between ``m`` and its neighboring nodes should be split.
+Return edges for further refinement if the phase of nodes added in the last
+iteration is outside the range of the phases of the original edge nodes
+(condition (5) of SA-GRPF).
 
 # References
 
-See Figure 5 of Dziedziewicz, et al., “Self-Adaptive Mesh Generator for Global Complex Roots
-and Poles Finding Algorithm,” doi: 10.1109/TMTT.2023.3238014.
+See Figure 5 of Dziedziewicz, et al., "Self-Adaptive Mesh Generator for Global Complex
+Roots and Poles Finding Algorithm," doi: 10.1109/TMTT.2023.3238014.
 """
-function findextremeedges!(edgestosplit::Dict, splitedges, mesh)
+function findextremeedges!(edgestosplit, splitedges, mesh)
     for e in splitedges
         A, B, M = e
         @assert M > A && M > B LazyString("node index M is not greater than A and B")
-        if unorderedphase(mesh, A, B, M)  # shouldsplit
-            for V in get_neighbours(mesh, M)
-                DT.is_ghost_vertex(V) || get!(edgestosplit, minmax(M, V), SpecialEdge.Extreme)
-            end
+        unorderedphase(mesh, A, B, M) || continue
+
+        for V in get_neighbours(mesh, M)
+            DT.is_ghost_vertex(V) || get!(edgestosplit, minmax(M, V), SpecialEdge.Extreme)
         end
     end
+    return nothing
 end
 
 function unorderedphase(mesh, A, B, M)
@@ -334,8 +379,7 @@ edges, and return `minlength`.
 `edgelengths` is a scratch vector that parallels `edgestocheck` on return.
 """
 function remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
-    K = keys(edgestosplit)
-    @assert all(issorted, K) LazyString("each edge of `edgestosplit` must be sorted with `minmax`")
+    @assert all(issorted, keys(edgestosplit)) LazyString("each edge of `edgestosplit` must be sorted with `minmax`")
     empty!(edgestocheck)
     empty!(edgelengths)
     minlength = Inf
@@ -343,7 +387,7 @@ function remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
         len = edge_length(mesh, e)
         minlength = min(minlength, len)
         se = minmax(e...)
-        if !in(se, K) && (len > tol)
+        if !haskey(edgestosplit, se) && (len > tol)
             push!(edgestocheck, se)
             push!(edgelengths, len)
         end
@@ -369,57 +413,72 @@ end
 
 """
     analyzegradients!(edgestosplit::Dict, ga::GradientAnalysis, mesh, edges::Vector,
-        prev_gradients, minlength, numtosplit)
+        prev_gradients, scale, numtosplit; collect::Bool=false)
 
 Return up to number `numtosplit` of `edges` for mesh refinement based on indicator value
-``I = α log₁₀(𝓁/minlength)`` where ``α`` is the angle between phase gradient vectors for
-triangles on each side of an edge and ``𝓁`` is the edge length. `minlength` is the length of
-the shortest edge in the mesh.
+``I = α log₁₀(𝓁/scale)`` where ``α`` is the angle between phase gradient vectors for
+triangles on each side of an edge and ``𝓁`` is the edge length. `scale` is the reference
+length of the logarithm: the global minimum solid edge length (SA-GRPF) or the
+median of the selection pool (aggressiveness gated mode).
+Keyword `collect` (default `false`) records gradient-selected edges into
+`ga.selectedgrad` in descending indicator rank for the insertion cap's drop order.
 
 See also: [`trianglegradient`](@ref)
 """
-function analyzegradients!(edgestosplit::Dict, ga::GradientAnalysis, mesh, edges::Vector,
-    prev_gradients, minlength, numtosplit)
+function analyzegradients!(edgestosplit::Dict, ga::GradientAnalysis, mesh,
+        edges::Vector, prev_gradients, scale, numtosplit; collect::Bool=false)
     @assert all(issorted, edges) LazyString("each edge of `edges` must be sorted by `minmax`")
 
-    # Split every edge if there are fewer edges than we need to split
+    collect && empty!(ga.selectedgrad)
+
     numedges = length(edges)
     if numedges <= numtosplit
+        collect && foreach(e -> push!(ga.selectedgrad, e), edges)
         foreach(e -> get!(edgestosplit, e, SpecialEdge.Gradient), edges)
         return nothing
     end
 
-    append!(ga.indicators, 
-        edgeindicator!(ga.gradients, e, mesh, prev_gradients, minlength) for e in edges)
+    append!(ga.indicators,
+        edgeindicator!(ga.gradients, e, mesh, prev_gradients, scale) for e in edges)
     p = partialsortperm(ga.indicators, 1:numtosplit, rev=true)
     numposindicators = count(>(eps(eltype(ga.indicators))), ga.indicators)
 
     if numposindicators < numtosplit
         if numposindicators > 0
             ve = view(edges, view(p, 1:numposindicators))
+            collect && foreach(e -> push!(ga.selectedgrad, e), ve)
             foreach(e -> get!(edgestosplit, e, SpecialEdge.Gradient), ve)
             numtosplit -= numposindicators
         end
-
-        # Fill the remaining by longest edge first up to the remaining numtosplit
         zerop = view(p, numposindicators+1:lastindex(p))
         append!(ga.remainingedgelengths, edge_length(mesh, e) for e in view(edges, zerop))
         l = partialsortperm(ga.remainingedgelengths, 1:numtosplit, rev=true)
         ve = view(edges, l)
+        collect && foreach(e -> push!(ga.selectedgrad, e), ve)
         foreach(e -> get!(edgestosplit, e, SpecialEdge.Gradient), ve)
-    else  # numposindicators >= numtosplit
+    else
         ve = view(edges, p)
+        collect && foreach(e -> push!(ga.selectedgrad, e), ve)
         foreach(e -> get!(edgestosplit, e, SpecialEdge.Gradient), ve)
     end
     return nothing
 end
 
-"Edge \"indicator\" where larger values signify better candidates for splitting."
-function edgeindicator!(gradients, e, mesh, prev_gradients, minlength)
-    u = get_adjacent(mesh, e)
-    v = get_adjacent(mesh, e[2], e[1])  # reverse edge for triangle on other side
+"Median of the selection-pool lengths."
+function _medianlength(lens::Vector{Float64})
+    isempty(lens) && return zero(Float64)
+    s = sort(lens)
+    n = length(s)
+    return iseven(n) ? (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2 : s[(n + 1) ÷ 2]
+end
 
-    # Edge is on boundary
+"Edge \"indicator\" where larger values signify better candidates for splitting.
+`scale` is the reference length of the indicator's logarithm: the global minimum
+solid edge length (reference mode) or the median of the selection pool (gated mode)."
+function edgeindicator!(gradients, e, mesh, prev_gradients, scale)
+    u = get_adjacent(mesh, e)
+    v = get_adjacent(mesh, e[2], e[1])
+
     if DT.is_ghost_vertex(u) || DT.is_ghost_vertex(v)
         return zero(Float64)
     end
@@ -430,14 +489,63 @@ function edgeindicator!(gradients, e, mesh, prev_gradients, minlength)
     gu = gradients[Tu] = get(prev_gradients, Tu, trianglegradient(Tu, mesh))
     gv = gradients[Tv] = get(prev_gradients, Tv, trianglegradient(Tv, mesh))
 
-    # Calculate angle `α` between phase gradients of adjacent triangles (that share an edge)
     α = atan(norm(cross(gu, gv)), dot(gu, gv))
     isnan(α) && (α = π)
 
     d = edge_length(mesh, e)
-    I = α*log10(d/minlength)
+    return α * log10(d / scale)
+end
 
-    return I
+"""
+    apply_insertion_cap!(edgestosplit, ga, cap)
+
+Trim `edgestosplit` to at most `cap` entries for this iteration's insertion
+pass. Drop order — extremes, then lowest-rank gradient slots
+(via `ga.selectedgrad`, descending rank), then skinny, then candidates.
+Edges that fell to `tol` are filtered before this is called;
+dropped extremes simply leave their condition to be re-detected next iteration.
+"""
+function apply_insertion_cap!(edgestosplit, ga, cap)
+    ndrop_ext = ndrop_grad = ndrop_skinny = ndrop_cand = 0
+    over(n) = n > cap
+
+    # 1. extremes (arbitrary order; Dict has none)
+    while length(edgestosplit) > cap && ndrop_ext < typemax(Int)
+        k = nothing
+        for (kk, v) in edgestosplit
+            v == SpecialEdge.Extreme && (k = kk; break)
+        end
+        k === nothing && break
+        delete!(edgestosplit, k)
+        ndrop_ext += 1
+    end
+    # 2. lowest-rank gradient slots (walk selectedgrad from the tail)
+    if length(edgestosplit) > cap && !isempty(ga.selectedgrad)
+        for e in reverse(ga.selectedgrad)
+            length(edgestosplit) <= cap && break
+            if get(edgestosplit, e, SpecialEdge.Normal) == SpecialEdge.Gradient
+                delete!(edgestosplit, e)
+                ndrop_grad += 1
+            end
+        end
+    end
+    # 3. skinny
+    while length(edgestosplit) > cap
+        k = nothing
+        for (kk, v) in edgestosplit
+            v == SpecialEdge.Skinny && (k = kk; break)
+        end
+        k === nothing && break
+        delete!(edgestosplit, k)
+        ndrop_skinny += 1
+    end
+    # 4. candidates (last resort; can only bind at the hard cap)
+    while length(edgestosplit) > cap
+        k = first(keys(edgestosplit))
+        delete!(edgestosplit, k)
+        ndrop_cand += 1
+    end
+    return ndrop_ext, ndrop_grad, ndrop_skinny, ndrop_cand
 end
 
 """
@@ -562,33 +670,41 @@ function zonetriangles!(triangles, verts, mesh, candidateedges)
 end
 
 """
-    adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck, tol,
-        nold, skinny_mode::SkinnyMode=BaseHeightRatio())
+    adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
+        edgelengths, tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio();
+        agg=nothing)
 
-`nold` is the highest index vertex of the previous iteration. It is startind - 1.
+`nold` is the highest index vertex of the previous iteration. It is `startind - 1`.
+
+Keyword `agg` selects the refinement mode: `nothing` (default) is reference SA-GRPF — the
+gradient quota `numtosplit` is the full size of `edgestosplit` and the indicator
+scale is the global minimum solid edge length. Passing an `AggressivenessParams` switches
+to gated mode: the quota is coupled to the candidate-edge count and the scale is the
+median of the selection pool.
 """
-function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter, edgestocheck,
-    edgelengths, tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio())
+function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter,
+        edgestocheck, edgelengths, tol, nold, skinny_mode::SkinnyMode=BaseHeightRatio();
+        agg=nothing)
 
-    # Check condition (5) of SAGRPF for new node zM added to the center of zA and zB:
-    # min{ϕA, ϕB} ≤ ϕM ≤ max{ϕA, ϕB}
-    # If condition is not met, split all edges attached to node zM
     findextremeedges!(edgestosplit, previter.splitedges, mesh)
 
-    # Always split at least one edge in gradient analysis. Don't count skinny edges.
-    numtosplit = max(1, length(edgestosplit))
+    numtosplit = agg === nothing ? max(1, length(edgestosplit)) :
+                 max(1, count(==(SpecialEdge.Candidate), values(edgestosplit)))
 
-    # Longest edge of "skinny" triangles
-    # Only need to look at newest triangles (with a vertex added since the last iteration)
     triangles = (T for T in each_solid_triangle(mesh) if maximum(T) > nold)
     findskinnyedges!(edgestosplit, triangles, mesh, skinny_mode)
 
     minlength = remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
     filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
-    analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients, minlength, numtosplit)
+
+    # Indicator scale: global minimum edge length (SA-GRPF) or
+    # the median of the selection pool (aggressive mode).
+    scale = agg === nothing ? minlength : _medianlength(edgelengths)
+
+    analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients,
+                      scale, numtosplit; collect = agg !== nothing)
 
     copy!(previter.gradients, ga.gradients)
-
     return nothing
 end
 
@@ -627,22 +743,24 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
     skinny_mode::SkinnyMode=BaseHeightRatio(),
     iterations::Union{Nothing,MeshIterations}=nothing)
 
-    (; maxiters, maxnodes, maxadaptivenodes, tol, numtasks) = params
+    (; maxiters, maxnodes, maxadaptivenodes, tol, numtasks, aggressiveness) = params
+    agg = aggressiveness
 
     previter = PreviousIteration(
-        Dict{TRIANGLETYPE,SVector{2,Float64}}(),  # gradients
+        Dict{TRIANGLETYPE,SVector{2,Float64}}(),
         Set{TRIANGLETYPE}()
     )
 
     ga = GradientAnalysis(
         Dict{TRIANGLETYPE,SVector{2,Float64}}(),
         Vector{Float64}(),
-        Vector{Float64}()
+        Vector{Float64}(),
+        Vector{EDGETYPE}()
     )
 
     edgestosplit = Dict{EDGETYPE, SpecialEdge.T}()
-    edgestocheck = Vector{EDGETYPE}()  # ordered Vector needed
-    edgelengths = Vector{Float64}()  # ordered Vector needed
+    edgestocheck = Vector{EDGETYPE}()
+    edgelengths = Vector{Float64}()
     candidatetriangles = Set{TRIANGLETYPE}()
     candidateedges = Set{EDGETYPE}()
     candidateverts = Set{VERTEXTYPE}()
@@ -670,8 +788,8 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
 
         if refinement_mode == :adaptive
             empty!(ga)
-            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck, edgelengths, tol, startind-1, skinny_mode)
-
+            adaptive!(edgestosplit, ga, mesh, previter, edgestocheck,
+                      edgelengths, tol, startind-1, skinny_mode; agg)
             if num_solid_vertices(mesh) >= maxadaptivenodes
                 refinement_mode = :regular
             end
@@ -683,6 +801,19 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
             filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
         end
 
+        cap = 0
+        dext = dgrad = dskn = dcnd = 0
+        if agg !== nothing
+            N = num_solid_vertices(mesh)
+            hard = max(0, maxnodes - N)
+            soft = isfinite(agg.growth_cap_factor) ?
+                   min(floor(Int, agg.growth_cap_factor * N), hard) : hard
+            cap = soft
+            if length(edgestosplit) > soft
+                dext, dgrad, dskn, dcnd = apply_insertion_cap!(edgestosplit, ga, soft)
+            end
+        end
+
         if refinement_mode == :regular && ncandidates > 0 && maxcandidatelen <= tol
             refinement_mode = :accuracy_achieved
         elseif isempty(edgestosplit)
@@ -692,9 +823,16 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         end
 
         if !isnothing(iterations)
+            stats = MeshStats(
+                count(==(SpecialEdge.Candidate), values(edgestosplit)),
+                count(==(SpecialEdge.Extreme),   values(edgestosplit)),
+                count(==(SpecialEdge.Skinny),    values(edgestosplit)),
+                count(==(SpecialEdge.Gradient), values(edgestosplit)),
+                dext, dgrad, dskn, dcnd, cap)
             push_mesh!(iterations, copy(mesh))
             push_edges!(iterations, copy(edgestosplit))
             push_mode!(iterations, refinement_mode)
+            push_stats!(iterations, stats)
         end
     end
 
@@ -704,7 +842,6 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         @info "Refinement aborted. `maxnodes` reached."
     end
 
-    # Handle case of loop never executing
     iter == 0 && updatecandidateedges!(candidateedges, mesh, 1)
 
     return candidateedges
@@ -884,6 +1021,8 @@ which to search.
 
 - `dedupe` removes duplicate roots and poles within `params.tol`.
 - `iterations` saves results at each iteration of the mesh refinement.
+- Set `params.aggressiveness = AggressivenessParams(...)` (default `nothing`) to opt
+    into the gated refinement mode; see [`AggressivenessParams`](@ref).
 
 !!! warning
 
@@ -914,6 +1053,9 @@ end
 
 Return `roots`, `poles`, `rootmult`, and `polemult` multiplicities if `ReturnMultiplicity()`
 is also provided to the `rootsandpoles` function.
+
+See [`rootsandpoles(f, mesh::ComplexMesh, params=FinderParams())`](@ref) for the keyword
+arguments and the `params.aggressiveness` gated-mode option.
 """
 function rootsandpoles(f, mesh::ComplexMesh, ::ReturnMultiplicity, params=FinderParams();
     refinement_mode=:adaptive,

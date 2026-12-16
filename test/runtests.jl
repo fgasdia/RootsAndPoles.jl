@@ -35,6 +35,7 @@ end
 
 @testset "RootsAndPoles" begin
     @testset "RootsAndPoles Internals" begin include("RootsAndPoles.jl") end
+    @testset "agressiveness" begin include("aggressiveness.jl") end
 
     @testset "Simple Rational Function" begin include("SimpleRationalFunction.jl") end
     @testset "Default Function" begin include("DefaultFunction.jl") end
