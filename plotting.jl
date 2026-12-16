@@ -56,10 +56,9 @@ function formatcom(mesh, contours)
     return xs, ys
 end
 
-function plotquadrants(mesh; title)
-    fig = Figure(size=(650, 650))
+function plotquadrants(fig, mesh; title)
     wh = (width=580, height=580)
-    ax = Axis(fig[1,1]; wh..., title, xlabel="Re(z)", ylabel="Im(z)")
+    ax = Axis(fig; wh..., title, xlabel="Re(z)", ylabel="Im(z)")
     xs, ys, cs = formatquadrants(mesh)
     tab10cmap = to_colormap(:tab10)
     quadrantcolormap = [CT.RGBA(0,0,0,1), tab10cmap[4], tab10cmap[2], tab10cmap[3], tab10cmap[1], tab10cmap[5]]
@@ -72,8 +71,7 @@ function plotquadrants(mesh; title)
                                 for (i, label) in enumerate(["0 ≤ arg f < π/2",
                                 "π/2 ≤ arg f < π", "π ≤ arg f < 3π/2", "3π/2 ≤ arg f < 2π",
                                 "candidate"])])
-    axislegend(ax, position=:rc)
-    display(GLMakie.Screen(), fig)
+    axislegend(ax, position=:rt)
 
     return fig, ax
 end

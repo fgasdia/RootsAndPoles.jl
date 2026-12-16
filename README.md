@@ -13,7 +13,7 @@ The SA-GRPF algorithm first generates a self-adaptive mesh on the complex plane 
 Candidate regions to search for roots and poles are determined and the discretized [Cauchy's argument principle](https://en.wikipedia.org/wiki/Argument_principle) is applied without needing the derivative of the function or integration over the contour.
 To improve the accuracy of the results, mesh refinement occurs inside the identified candidate regions.
 
-![simplefcn](simplefcn_sagrpf.png)
+![simplefcn](simplefcn_aggressiveness.png)
 
 ## Usage
 
@@ -62,11 +62,24 @@ By default, the vectors of identified roots and poles are "deduplicated" in case
 The deduplication checks for uniqueness up to one less digit after the decimal (rounded) than the order of `tol`.
 For example, if `tol = 1e-9`, all entries of `zroots` and `zpoles` must be unique to the 8th digit after the decimal place.
 
-
 ```julia
 params = FinderParams(tol=1e-6, maxadaptivenodes=500)
 zroots, zpoles = rootsandpoles(simplefcn, coords, params)
 ```
+
+For functions with expensive evaluations and tightly clustered roots and poles, the
+optional `aggressiveness` refinement mode can reduce the number of function
+evaluations by focusing mesh refinement on difficult regions. It is enabled by
+passing `AggressivenessParams` to `FinderParams`; the default `aggressiveness =
+nothing` reproduces the reference SA-GRPF behavior exactly.
+
+```julia
+zroots, zpoles = rootsandpoles(simplefcn, coords, FinderParams(tol=1e-6, aggressiveness=AggressivenessParams()))
+```
+
+The figure above compares the final mesh for `simplefcn` using the reference
+settings (left) and `aggressiveness = AggressivenessParams()` (right). Note how
+the gated mode has fewer total function evaluations.
 
 Evaluation of the user-provided function, e.g. `simplefcn`, can be parallelized by spawning `numtasks` tasks.
 The function is called at every node of the triangulation and the results should be independent of one another.
@@ -97,8 +110,15 @@ using GLMakie
 
 coords = ComplexMesh([-2-2im, 2-2im, -2+2im, 2+2im]; rng=RNG)
 zroots, zpoles = rootsandpoles(simplefcn, coords)
-fig, ax = plotquadrants(coords; title="Simple rational function f")
-save("simplefcn_sagrpf.png", fig)
+fig = Figure(size=(1300, 650))
+plotquadrants(fig[1,1], coords; title="SA-GRPF - $(RP.num_solid_vertices(coords)) nodes")
+
+coords = ComplexMesh([-2-2im, 2-2im, -2+2im, 2+2im]; rng=RNG)
+zroots, zpoles = rootsandpoles(simplefcn, coords, FinderParams(aggressiveness=AggressivenessParams()))
+plotquadrants(fig[1,2], coords; title="AggressivenessParams() - $(RP.num_solid_vertices(coords)) nodes")
+
+# display(GLMakie.Screen(), fig)
+save("simplefcn_aggressiveness.png", fig)
 ```
 
 ### Additional examples
