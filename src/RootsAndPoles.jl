@@ -87,7 +87,7 @@ end
 Base.empty!(ga::GradientAnalysis) = foreach(f->empty!(getfield(ga, f)), fieldnames(GradientAnalysis))
 
 "Per-iteration insertion bookkeeping (gated-mode attribution data)."
-struct InsertStats
+struct MeshStats
     ncand::Int
     nextreme::Int
     nskinny::Int
@@ -129,14 +129,14 @@ struct MeshIterations{M<:ComplexMesh}
     mesh::Vector{M}
     splitedges::Vector{Dict{EDGETYPE,SpecialEdge.T}}  # reason for splitting
     refinement_mode::Vector{Symbol}
-    insertstats::Vector{InsertStats}
+    stats::Vector{MeshStats}
 end
 MeshIterations(m::M) where {M} =
     MeshIterations{M}(Vector{M}(), Vector{Dict{EDGETYPE,SpecialEdge.T}}(),
-                      Vector{Symbol}(), InsertStats[])
+                      Vector{Symbol}(), MeshStats[])
 MeshIterations{M}(mesh, edges, modes) where {M} =
-    MeshIterations{M}(mesh, edges, modes, InsertStats[])
-push_stats!(mi::MeshIterations, s) = push!(mi.insertstats, s)
+    MeshIterations{M}(mesh, edges, modes, MeshStats[])
+push_stats!(mi::MeshIterations, s) = push!(mi.stats, s)
 push_mesh!(mi::MeshIterations, m) = push!(mi.mesh, m)
 push_edges!(mi::MeshIterations, e) = push!(mi.splitedges, e)
 push_mode!(mi::MeshIterations, m) = push!(mi.refinement_mode, m)
@@ -697,8 +697,8 @@ function adaptive!(edgestosplit::Dict, ga::GradientAnalysis, mesh, previter,
     minlength = remainingedges!(edgestocheck, edgelengths, mesh, edgestosplit, tol)
     filter!(e -> edge_length(mesh, e.first) > tol, edgestosplit)
 
-    # Indicator scale: global minimum solid edge length (reference mode;
-    # or the median of the selection pool (gated mode; drift removed).
+    # Indicator scale: global minimum edge length (SA-GRPF) or
+    # the median of the selection pool (aggressive mode).
     scale = agg === nothing ? minlength : _medianlength(edgelengths)
 
     analyzegradients!(edgestosplit, ga, mesh, edgestocheck, previter.gradients,
@@ -823,7 +823,7 @@ function refinemesh!(f, mesh; params::FinderParams, refinement_mode=:adaptive,
         end
 
         if !isnothing(iterations)
-            stats = InsertStats(
+            stats = MeshStats(
                 count(==(SpecialEdge.Candidate), values(edgestosplit)),
                 count(==(SpecialEdge.Extreme),   values(edgestosplit)),
                 count(==(SpecialEdge.Skinny),    values(edgestosplit)),
