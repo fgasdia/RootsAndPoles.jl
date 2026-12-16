@@ -2,6 +2,8 @@
 
 Important notices about MAJOR and MINOR version releases.
 
+- `v3.1.0`: Adds optional `AggressivenessParams` to `FinderParams` (`aggressiveness`) to limit the number of edge insertions and focus effort on difficult regions. Default `aggressiveness = nothing` is identical to previous behavior.
+
 - `v3.0.0`: Major breaking changes to interface. Change of triangulation library from VoronoiDelaunay.jl to DelaunayTriangulation.jl. Updated multi-tasking approach. Implementation of SA-GRPF algorithm.
 
 - `v2.0.0`: Bump minimum Julia to v1.7 and upgrades Manifest to version 2.0. GRPFParams is now immutable.

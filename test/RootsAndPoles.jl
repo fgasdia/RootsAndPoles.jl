@@ -133,7 +133,8 @@ end
     ga = RP.GradientAnalysis(
         Dict{RP.TRIANGLETYPE,SVector{2,Float64}}(),
         Vector{Float64}(),
-        Vector{Float64}()
+        Vector{Float64}(),
+        Vector{RP.EDGETYPE}()
     )
     push!(ga.gradients, 
         (1,2,3)=>SVector(0.0,0.0), (4,5,6)=>SVector(0.0, 1.0), (7,8,9)=>SVector(1.0,1.5)
